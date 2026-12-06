@@ -32,8 +32,8 @@
 
 ## 功能特性
 
-- **无限存储** - 不限数量的图片和文件上传
-- **完全免费** - 托管于 Cloudflare，免费额度内零成本
+- **多后端托管** - 实际容量与文件数量受选择的后端、配额、请求限制和成本约束
+- **免费额度可用** - 可在 Cloudflare 免费额度内运行，超出配额及部分存储服务可能计费
 - **免费域名** - 使用 `*.pages.dev` 二级域名，也支持自定义域名
 - **多存储后端** - 支持 Telegram、Cloudflare R2、S3 兼容存储、Discord、HuggingFace、WebDAV、GitHub
 - **Telegram Webhook 回链** - 机器人在频道/群接收文件后自动回复直链
@@ -165,16 +165,17 @@ docker run -d \
 
 首次启动时，如果没有提供 `CONFIG_ENCRYPTION_KEY` 和 `SESSION_SECRET`，容器会自动生成并保存到数据卷的 `/app/data/runtime.env`。删除容器不会丢失这些密钥；删除数据卷才会丢失。
 
-公网部署时建议显式设置后台账号：
+**生产提示：** 上面的无凭据命令仅用于本机隔离测试；不要在未配置管理员认证、上传限制和网络访问控制前将 8080 端口开放到公网。以下示例先生成随机密码，通过环境变量传入：
 
 ```bash
+export BASIC_PASS="$(openssl rand -base64 32)"
 docker run -d \
   --name kvault \
   --restart unless-stopped \
   -p 8080:8080 \
   -v kvault_data:/app/data \
   -e BASIC_USER=admin \
-  -e BASIC_PASS='换成强密码' \
+  -e BASIC_PASS \
   ghcr.io/katelya77/k-vault:latest
 ```
 
@@ -190,6 +191,7 @@ docker compose up -d
 
 ```bash
 cp .env.example .env
+# 编辑 .env，设置强随机 BASIC_PASS 后再暴露到公网。
 ```
 
 编辑 `.env` 后重启：
@@ -212,7 +214,9 @@ docker compose up -d
 
 Docker 下也可以不预先写存储环境变量，启动后到管理后台新增/测试/切换存储配置。WebDAV 页面、API Token、API v1 上传、短链和文件直链都走同一个 `8080` 入口。
 
-完整 Docker 说明请查看 [README-DOCKER.md](README-DOCKER.md)。
+完整 Docker 说明请查看 [README-DOCKER.md](README-DOCKER.md)。公开部署与凭据处理请查看 [安全部署指南](docs/secure-public-deployment.md)。
+
+本地 Pages 开发执行 `npm start` 时会创建被 Git 忽略的 `.dev.vars`，生成唯一管理员凭据；不要提交此文件或将开发环境密码复制到生产配置。
 
 ### WebDAV 回归验证（Cloudflare Pages / Docker 通用）
 
@@ -222,7 +226,7 @@ Docker 下也可以不预先写存储环境变量，启动后到管理后台新�
 
 ```bash
 BASE_URL=https://你的域名 \
-BASIC_USER=admin BASIC_PASS=your_password \
+BASIC_USER=admin BASIC_PASS="$BASIC_PASS" \
 SMOKE_STORAGE_TYPE=webdav \
 SMOKE_STORAGE_CONFIG_JSON='{"baseUrl":"https://dav.example.com","username":"u","password":"p","rootPath":"uploads"}' \
 node scripts/storage-regression.js
@@ -269,8 +273,8 @@ curl -i -X POST "http://localhost:8080/api/auth/login" \
 
 | 变量名 | 说明 | 示例 |
 | :--- | :--- | :--- |
-| `CUSTOM_BOT_API_URL` | 自部署 Bot API 地址（不填则默认 `https://api.telegram.org`） | `http://127.0.0.1:8081` |
-| `PUBLIC_BASE_URL` | Webhook 回链时使用的公网域名（建议填写） | `https://img.example.com` |
+| `CUSTOM_BOT_API_URL` | K-Vault 运行环境能访问的自部署 Bot API 地址（不填则使用官方 API） | `https://bot-api.example.com` |
+| `PUBLIC_BASE_URL` | Webhook 回链的公共地址。上传页可按次选择用它生成分享链接，图库也可单独复制公共链接。支持部署在反向代理的子路径下 | `https://img.example.com` |
 | `TG_WEBHOOK_SECRET` | Webhook 密钥，校验头 `X-Telegram-Bot-Api-Secret-Token` | `your-secret` |
 | `TELEGRAM_LINK_MODE` | Telegram 链接模式，设为 `signed` 启用签名直链 | `signed` |
 | `MINIMIZE_KV_WRITES` | 设为 `true` 时启用低 KV 写入策略（也会启用签名直链） | `true` |
@@ -293,7 +297,7 @@ curl -X POST "https://api.telegram.org/bot<YOUR_BOT_TOKEN>/setWebhook" \
   -d "{\"url\":\"https://img.example.com/api/telegram/webhook\",\"secret_token\":\"<YOUR_SECRET>\",\"allowed_updates\":[\"message\",\"channel_post\"]}"
 ```
 
-**`setWebhook` 示例（自部署 Bot API）：**
+**`setWebhook` 示例（在自部署 Bot API 所在机器执行）：**
 
 ```bash
 curl -X POST "http://127.0.0.1:8081/bot<YOUR_BOT_TOKEN>/setWebhook" \
@@ -303,22 +307,12 @@ curl -X POST "http://127.0.0.1:8081/bot<YOUR_BOT_TOKEN>/setWebhook" \
 
 **Webhook 验证与排查：**
 
-1. `setWebhook` 返回 `{"ok":true,"result":true}` 只代表 Telegram 接受了 webhook 地址，不代表 Bot 已经成功回链。
-2. 调用 `getWebhookInfo` 查看 Telegram 是否正在向你的 Pages 域名投递更新：
+1. 先访问 `https://img.example.com/api/telegram/webhook`。GET 返回 `ok: true` 表示 K-Vault 路由可达，随后还需确认 Telegram 的 POST 投递。
+2. 在注册时使用的同一 Bot API 上调用 `getWebhookInfo`。核对 `url` 是否为当前部署的完整 webhook 地址，并检查 `pending_update_count` 和最近的 `last_error_message`。如果仍指向旧域名，用正确的 URL 和 `secret_token` 重新调用 `setWebhook`。[Telegram Bot API](https://core.telegram.org/bots/api#getwebhookinfo)
+3. 发一条新文件消息，检查 Pages Functions 的 POST 状态。401 表示 `secret_token` 与 Pages 的 `TG_WEBHOOK_SECRET`（或 `TELEGRAM_WEBHOOK_SECRET`）不一致。频道需要订阅 `channel_post`，群聊需要订阅 `message`。
+4. 已生成 `directLink` 但没有回复时，检查 POST 响应的 `reply.ok` 和 `reply.reason`。`disabled` 表示回链通知被 `TG_UPLOAD_NOTIFY` 或 `TELEGRAM_UPLOAD_NOTIFY` 关闭。Telegram 拒绝发送时，检查 Bot 的频道或群发言权限。群里收不到文件消息时，检查 BotFather 的隐私模式。
 
-```bash
-curl "https://api.telegram.org/bot<YOUR_BOT_TOKEN>/getWebhookInfo"
-```
-
-3. 在群/频道发送图片或文件后，查看 Cloudflare Pages Functions 日志。K-Vault 的 webhook POST 响应会包含：
-   - `directLink`：生成的 `/file/...` 链接
-   - `reply.ok`：是否成功调用 `sendMessage`
-   - `reply.reason`：失败时的 Telegram API 描述或跳过原因
-4. 如果 `reply.ok=false`：
-   - 确认 Bot 在频道中是管理员，或在群里有发言权限。
-   - 确认 `TG_UPLOAD_NOTIFY` / `TELEGRAM_UPLOAD_NOTIFY` 没有被设置为 `false`。
-   - 如果设置了 `TG_WEBHOOK_SECRET`，`setWebhook` 的 `secret_token` 必须完全一致。
-   - 群聊场景如果 Bot 收不到普通消息，关闭 BotFather 中的隐私模式，或让用户显式 @Bot。
+Cloudflare Pages 需要能从外部访问 `CUSTOM_BOT_API_URL`。上例中的 `127.0.0.1` 用于在 Bot API 所在机器注册 webhook，Pages 环境变量应填写可访问的 API 地址。
 
 > **关于 2G 文件：**  
 > 使用自部署 Bot API（`CUSTOM_BOT_API_URL`）并由 Telegram 客户端直接发到群/频道，再由 Webhook 回链，可利用 Bot API 大文件能力（常见可到 2GB）。  
@@ -333,7 +327,7 @@ curl "https://api.telegram.org/bot<YOUR_BOT_TOKEN>/getWebhookInfo"
 - `TELEGRAM_LINK_MODE=signed`（仅 Telegram 文件使用签名直链）
 - 或 `MINIMIZE_KV_WRITES=true`（同时影响分片上传任务写入策略）
 
-启用后，Telegram 文件默认仍会写入轻量 KV 索引（用于后台列表和管理操作），下载时通过签名参数直接解析 `file_id`，从而降低 KV 读写压力。设置 `TELEGRAM_METADATA_MODE=off` 时，签名 Telegram 上传会跳过 API 上传后的 KV 元数据探测：`password`、`expires_in`、`max_downloads`、`slug` 会被忽略，响应也不提供删除链接。设置 `MINIMIZE_KV_WRITES=true` 时，API Token 鉴权仍需读取 KV，但 `lastUsedAt` 仅在首次使用及之后至少间隔一小时才写回。
+启用后，Telegram 文件默认仍会写入轻量 KV 索引（用于后台列表和管理操作）。下载时从签名解析 `file_id`，并检查已有索引中的分享限制。设置 `TELEGRAM_METADATA_MODE=off` 时，签名 Telegram 上传会跳过 API 上传后的 KV 元数据探测：`password`、`expires_in`、`max_downloads`、`slug` 会被忽略，响应也不提供删除链接。设置 `MINIMIZE_KV_WRITES=true` 时，API Token 鉴权仍需读取 KV，但 `lastUsedAt` 仅在首次使用及之后至少间隔一小时才写回。
 
 > **可选取舍：** 若你希望 Telegram 文件完全不写入 KV，请额外设置 `TELEGRAM_METADATA_MODE=off`。此时文件不会出现在后台列表，也无法使用依赖 KV 元数据的标签/黑白名单/删除流程。
 
@@ -382,7 +376,7 @@ curl "https://api.telegram.org/bot<YOUR_BOT_TOKEN>/getWebhookInfo"
 
 ### R2 存储（大文件支持，可选）
 
-配置 R2 可支持最大 100MB 文件上传：
+在 Cloudflare Pages 绑定原生 R2 存储桶：
 
 1. **创建存储桶**
    - Cloudflare Dashboard → `R2 对象存储` → `创建存储桶`
@@ -395,6 +389,12 @@ curl "https://api.telegram.org/bot<YOUR_BOT_TOKEN>/getWebhookInfo"
 3. **启用 R2**
    - `设置` → `环境变量` → 添加 `USE_R2` = `true`
    - 重新部署
+
+同时绑定 `img_url` 并配置 `BASIC_USER` / `BASIC_PASS` 后，管理员登录上传页并选择 R2。超过 100 MiB 的本地文件自动使用 R2 原生分片，单文件上限为 20 GiB，每个请求上传 16 MiB 或更小的分片。
+
+- 暂停或断网后可直接重试。关闭页面后，在同一浏览器重新选择原文件和目录，继续上传尚未确认的分片。浏览器存储不可用时，断点只保存在当前页面。更换管理员凭据会使旧会话失效。
+- 放弃上传时，在失败或暂停项选择「放弃断点」，R2 会中止尚未完成的上传。对于关闭页面后遗留的分片，保留 R2 桶的默认清理规则，通常会在启动上传七天后回收。自定义规则可能缩短续传窗口。[R2 生命周期规则](https://developers.cloudflare.com/r2/buckets/object-lifecycles/)
+- R2 已完成而 KV 索引暂时写入失败时，重试会补写索引并返回原来的直链。URL 导入、访客、API Token 和 Docker 继续使用各自的上传上限。
 
 > 如果重新部署时报 `binding R2_BUCKET of type r2_bucket contains an invalid jurisdiction`，说明 Cloudflare Pages 在校验 R2 绑定元数据时失败，不是上传代码报错。普通 R2 桶不要设置 `jurisdiction`；只有带数据驻留限制的桶才使用 `eu` 或 `fedramp`。按 [Cloudflare Pages R2 绑定排查](docs/cloudflare-pages-r2.md) 删除并重建 Production/Preview 绑定，或运行 `npm run pages:r2:doctor -- --check` 校验 `wrangler.jsonc`。
 
@@ -491,10 +491,7 @@ curl "https://api.telegram.org/bot<YOUR_BOT_TOKEN>/getWebhookInfo"
 4. 在 Cloudflare Pages 添加 `HF_TOKEN` 和 `HF_REPO` 环境变量
 5. 重新部署
 
-**限制：**
-- 普通上传（base64）：约 35MB/文件
-- LFS 上传：最大 50GB/文件
-- 免费用户仓库总大小：约 50GB
+K-Vault 会根据 Hugging Face 的预上传响应自动选择普通上传或 LFS，无需额外配置。Cloudflare Pages 版的上传入口在转发前会限制单个文件为 35 MiB。超过此大小的文件请使用 R2、S3 或 WebDAV。
 
 ### WebDAV 存储（可选）
 
@@ -639,6 +636,12 @@ curl "https://api.telegram.org/bot<YOUR_BOT_TOKEN>/getWebhookInfo"
 
 ---
 
+### 网页分享密码
+
+管理员可以在文件管理页面为已索引的文件设置、更换或移除分享密码。复制原文件链接并单独发送密码。接收者用浏览器打开直链或短链，输入密码后即可下载。API 客户端仍可使用 `X-File-Password`、`X-Share-Password` 或原有的 `password` 查询参数。未索引的 Telegram 签名链接无法在管理页设置密码。
+
+密码保护覆盖经过 K-Vault 的下载。请将存储源文件保持私有，并通过 K-Vault 分享。Cloudflare Pages 通过 Workers KV 保存设置，新增、更换或移除密码可能需要 60 秒或更久才能在所有地区生效。[Cloudflare KV 一致性说明](https://developers.cloudflare.com/kv/concepts/how-kv-works/#consistency)
+
 ## 使用限制
 
 **Cloudflare 免费额度：**
@@ -656,13 +659,13 @@ curl "https://api.telegram.org/bot<YOUR_BOT_TOKEN>/getWebhookInfo"
 | Telegram（Cloudflare Pages 网页上传） | 20MB；更大的 Telegram 文件建议通过 Telegram 客户端发送，再由 Webhook 回链 |
 | Telegram（Docker 网页上传） | 50MB（受 Bot API 上传限制影响） |
 | Telegram（自部署 Bot API + Telegram 客户端 + Webhook） | 受 Bot API 与部署环境影响，常见可达 2GB |
-| Cloudflare R2 | 100MB（分片上传） |
+| Cloudflare Pages R2 | 管理员网页上传 20 GiB（超过 100 MiB 使用原生分片） |
 | S3 兼容存储 | 100MB（分片上传） |
 | Discord（无 Boost） | 25MB |
 | Discord（Level 2+） | 50-100MB |
-| HuggingFace | 35MB（普通）/ 50GB（LFS） |
+| HuggingFace（Cloudflare Pages） | 35 MiB |
 
-> 说明：`/api/upload-from-url` 当前仍按 20MB 限制处理 Telegram 上传。
+> Cloudflare Pages 的 `/api/upload-from-url` 在 Telegram 模式下默认处理 20 MiB 及以内的文件。绑定了 `R2_BUCKET` 时，超过 20 MiB 的文件自动存入 R2。该接口的文件大小上限为 100 MiB。
 
 ---
 
